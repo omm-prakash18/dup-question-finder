@@ -131,6 +131,17 @@ def test_persist_index_roundtrip(retriever):
     assert faiss.read_index(retriever.index_path).ntotal == len(CORPUS) + 1
 
 
+def test_recovers_vectors_lost_in_crash(retriever):
+    retriever.add_question("Question ingested right before a crash?")
+    # Simulate a restart from the on-disk index that never got the new vector.
+    enc = FakeEncoder()
+    stale = faiss.IndexFlatIP(DIM)
+    stale.add(enc.encode(CORPUS))
+    restarted = SimilarQuestionRetriever(db_path=retriever.db_path, model=enc, index=stale)
+    assert restarted.index.ntotal == len(CORPUS) + 1
+    assert restarted.search("Question ingested right before a crash?", top_k=1)[0]["question_id"] == 104
+
+
 def test_rerank_does_not_mutate_input(retriever):
     class CE:
         def predict(self, pairs):

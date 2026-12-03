@@ -102,7 +102,33 @@ class SimilarQuestionRetriever:
 
         self._reranker = None
         self._reranker_lock = threading.Lock()
+        self._reconcile()
         logger.info("Retriever ready (index size=%d).", self.index.ntotal)
+
+    def _reconcile(self) -> None:
+        """
+        Re-embed questions that SQLite has but the FAISS index lost — e.g. live
+        ingestions from a process that crashed before persist_index() ran.
+        """
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        try:
+            rows = conn.execute(
+                "SELECT faiss_idx, question_text FROM questions WHERE faiss_idx >= ? ORDER BY faiss_idx",
+                (int(self.index.ntotal),),
+            ).fetchall()
+        except sqlite3.OperationalError:  # no faiss_idx column yet (index not built)
+            return
+        finally:
+            conn.close()
+        expected = list(range(int(self.index.ntotal), int(self.index.ntotal) + len(rows)))
+        if not rows:
+            return
+        if [r[0] for r in rows] != expected:
+            logger.error("FAISS/SQLite gap is not contiguous; run a full re-index.")
+            return
+        self.index.add(self.embed([r[1] for r in rows]))
+        self._dirty = True
+        logger.warning("Recovered %d question(s) missing from the FAISS index.", len(rows))
 
     # ── Embedding & search ────────────────────────────────────────────────────
     def embed(self, questions: list[str]) -> np.ndarray:
