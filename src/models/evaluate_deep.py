@@ -114,7 +114,6 @@ def run_deep_evaluation():
         for slice_name, slice_df in slices.items():
             if len(slice_df) == 0:
                 continue
-            slice_idx = slice_df.index
             slice_y = y_test[slice_df.index]
             slice_prob = y_prob[slice_df.index]
             slice_pred = (slice_prob >= 0.5).astype(int)

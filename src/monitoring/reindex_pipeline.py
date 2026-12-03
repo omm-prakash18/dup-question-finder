@@ -167,7 +167,7 @@ def incremental_add(new_df: pd.DataFrame, model: SentenceTransformer):
 
     # Update SQLite with new FAISS IDs
     conn = sqlite3.connect(db_path)
-    updates = [
+    [
         (existing_size + i, row["question_id"])
         for i, row in enumerate(new_df.to_dict("records"))
     ]

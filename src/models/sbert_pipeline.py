@@ -337,7 +337,7 @@ def evaluate_retrieval_quality(retriever: SimilarQuestionRetriever, test_df: pd.
         ground_truth.setdefault(row["qid1"], []).append(row["qid2"])
         ground_truth.setdefault(row["qid2"], []).append(row["qid1"])
 
-    sample_qids = list(ground_truth.keys())[:1000]
+    list(ground_truth.keys())[:1000]
 
     # Load question texts & faiss_idx mapping from SQLite
     db_path = FAISS_DIR / FAISS_CFG["metadata_db"]
