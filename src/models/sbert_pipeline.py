@@ -39,11 +39,9 @@ WHY IVFFlat + GPU?
 import logging
 import os
 import sqlite3
-import struct
 from pathlib import Path
-from typing import Tuple, List, Dict, Any, Optional
+from typing import Tuple
 
-import yaml
 import numpy as np
 import pandas as pd
 import torch
@@ -55,30 +53,20 @@ from sentence_transformers import (
     evaluation,
 )
 from torch.utils.data import DataLoader
-from tqdm import tqdm
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from src.evaluation.metrics import evaluate_retrieval, print_retrieval_report
+from src.config import (  # noqa: E402
+    PROCESSED_DIR, FAISS_DIR, SBERT_CFG, FAISS_CFG,
+    SBERT_MODEL_PATH, ensure_data_dirs,
+)
+from src.evaluation.metrics import evaluate_retrieval, print_retrieval_report  # noqa: E402
+# Re-exported for backward compatibility: `from src.models.sbert_pipeline import SimilarQuestionRetriever`
+from src.models.retriever import SimilarQuestionRetriever  # noqa: E402,F401
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
-CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.yaml"
-with open(CONFIG_PATH) as f:
-    CFG = yaml.safe_load(f)
-
-PROCESSED_DIR = Path(CFG["paths"]["processed_data"])
-MODEL_DIR     = Path(CFG["paths"]["model_dir"])
-FAISS_DIR     = Path(CFG["paths"]["faiss_dir"])
-MODEL_DIR.mkdir(parents=True, exist_ok=True)
-FAISS_DIR.mkdir(parents=True, exist_ok=True)
-
-SBERT_CFG = CFG["sbert"]
-FAISS_CFG = CFG["faiss"]
-
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-logger.info(f"Using device: {DEVICE}")
 
 
 # ── PHASE 1: Fine-tuning ──────────────────────────────────────────────────────
@@ -127,7 +115,7 @@ def prepare_evaluator(val_df: pd.DataFrame):
 
 def fine_tune_sbert(train_df: pd.DataFrame, val_df: pd.DataFrame):
     model_name = SBERT_CFG["base_model"]
-    output_dir = SBERT_CFG["output_model_dir"]
+    output_dir = str(SBERT_MODEL_PATH)
     
     # Fast path: load fine-tuned model if already saved
     if Path(output_dir).exists() and (Path(output_dir) / "config.json").exists():
@@ -135,7 +123,7 @@ def fine_tune_sbert(train_df: pd.DataFrame, val_df: pd.DataFrame):
         return SentenceTransformer(output_dir, device=DEVICE)
 
     logger.info(f"Loading base model: {model_name}")
-    model = SentenceTransformer(model_name, device=DEVICE)
+    model = SentenceTransformer(model_name, device=DEVICE, revision=SBERT_CFG.get("base_model_revision"))
     model.max_seq_length = SBERT_CFG["max_seq_length"]
 
     # On CPU, sample 1,000 representative training pairs to complete Phase 1 in ~2 minutes
@@ -283,8 +271,8 @@ def save_faiss_index(index: faiss.Index):
     if FAISS_CFG.get("use_gpu", False):
         try:
             index = faiss.index_gpu_to_cpu(index)
-        except Exception:
-            pass  # Already CPU index (e.g. GPU wasn't actually available)
+        except Exception:  # Already CPU index (e.g. GPU wasn't actually available)
+            logger.debug("Index already on CPU; no GPU->CPU copy needed.")
     faiss.write_index(index, str(index_path))
     logger.info(f"FAISS index saved to {index_path}")
 
@@ -336,177 +324,6 @@ def update_sqlite_faiss_ids(corpus_df: pd.DataFrame):
 
 
 # ── PHASE 3: Retrieval & Evaluation ──────────────────────────────────────────
-class SimilarQuestionRetriever:
-    """
-    Encapsulates the full retrieval pipeline for use in evaluation and API.
-    """
-
-    def __init__(self, model_path: str, index_path: str, db_path: str):
-        self.model = SentenceTransformer(model_path, device=DEVICE)
-        self.model.max_seq_length = SBERT_CFG["max_seq_length"]
-
-        logger.info(f"Loading FAISS index from {index_path}...")
-        self.index = faiss.read_index(index_path)
-        self.index.nprobe = FAISS_CFG["nprobe"]
-
-        # Move FAISS index to GPU only if config says so AND faiss-gpu is available
-        if FAISS_CFG.get("use_gpu", False):
-            try:
-                res = faiss.StandardGpuResources()
-                self.index = faiss.index_cpu_to_gpu(res, 0, self.index)
-                logger.info("FAISS index loaded onto GPU for search.")
-            except AttributeError:
-                logger.info("faiss-gpu not available — searching on CPU (still fast).")
-
-        self.db_path = db_path
-        self.cache = []  # list of (query_text, query_emb, results)
-        self.cache_threshold = CFG["api"].get("cache_threshold", 0.95)
-        self.cache_max_size = CFG["api"].get("cache_max_size", 1000)
-        self.cache_hits = 0
-        self.cache_misses = 0
-
-        self._reranker = None
-        logger.info("Retriever ready.")
-
-    def embed_query(self, question: str) -> np.ndarray:
-        """Embed a single query question. Returns (1, 768) float32 array."""
-        emb = self.model.encode(
-            [question],
-            normalize_embeddings=True,
-            convert_to_numpy=True,
-            show_progress_bar=False,
-        )
-        return emb.astype(np.float32)
-
-    def search(self, question: str, top_k: int = 5) -> list[dict]:
-        """
-        Given a question string, return top_k most similar questions.
-
-        Returns:
-            List of dicts: [{question_id, question_text, score}, ...]
-        """
-        query_emb = self.embed_query(question)
-        scores, faiss_ids = self.index.search(query_emb, top_k)
-
-        # scores[0] and faiss_ids[0] are the results for the single query
-        results = self._fetch_from_sqlite(faiss_ids[0].tolist(), scores[0].tolist())
-        return results
-
-    def search_batch(self, questions: list[str], top_k: int = 5) -> list[list[dict]]:
-        """Vectorized batch search for multiple questions."""
-        embs = self.model.encode(
-            questions,
-            normalize_embeddings=True,
-            convert_to_numpy=True,
-            show_progress_bar=False,
-        ).astype(np.float32)
-
-        scores_batch, faiss_ids_batch = self.index.search(embs, top_k)
-
-        all_results = []
-        for scores, faiss_ids in zip(scores_batch, faiss_ids_batch):
-            res = self._fetch_from_sqlite(faiss_ids.tolist(), scores.tolist())
-            all_results.append(res)
-        return all_results
-
-    def search_with_cache(self, question: str, top_k: int = 5) -> tuple[list[dict], bool]:
-        """
-        Search with in-memory semantic LRU caching.
-        Returns: (results, was_cached)
-        """
-        query_emb = self.embed_query(question)
-
-        # Check semantic cache
-        for cached_q, cached_emb, cached_res in reversed(self.cache):
-            sim = float(np.dot(query_emb[0], cached_emb[0]))
-            if sim >= self.cache_threshold:
-                self.cache_hits += 1
-                return cached_res[:top_k], True
-
-        # Cache miss
-        self.cache_misses += 1
-        scores, faiss_ids = self.index.search(query_emb, top_k)
-        results = self._fetch_from_sqlite(faiss_ids[0].tolist(), scores[0].tolist())
-
-        # Save to cache
-        if len(self.cache) >= self.cache_max_size:
-            self.cache.pop(0)
-        self.cache.append((question, query_emb, results))
-
-        return results, False
-
-    def add_question(self, question_text: str) -> tuple[int, int]:
-        """
-        Dynamically embed and insert a new question into FAISS index and SQLite DB.
-        Returns: (new_question_id, new_faiss_idx)
-        """
-        emb = self.embed_query(question_text)
-        faiss_idx = int(self.index.ntotal)
-        self.index.add(emb)
-
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("SELECT COALESCE(MAX(question_id), 0) + 1 FROM questions")
-        new_qid = int(cursor.fetchone()[0])
-
-        cursor.execute(
-            "INSERT INTO questions (question_id, question_text, faiss_idx) VALUES (?, ?, ?)",
-            (new_qid, question_text, faiss_idx),
-        )
-        conn.commit()
-        conn.close()
-        logger.info(f"Dynamically ingested question id={new_qid}, faiss_idx={faiss_idx}")
-        return new_qid, faiss_idx
-
-    def rerank(self, query: str, candidates: list[dict], top_k: int = 5) -> list[dict]:
-        """
-        Re-ranks candidate questions using a Cross-Encoder model.
-        """
-        if not candidates:
-            return candidates
-
-        if self._reranker is None:
-            try:
-                from sentence_transformers import CrossEncoder
-                rerank_model_name = CFG["api"].get("rerank_model", "cross-encoder/ms-marco-MiniLM-L-6-v2")
-                logger.info(f"Loading CrossEncoder reranker: {rerank_model_name}")
-                self._reranker = CrossEncoder(rerank_model_name)
-            except Exception as e:
-                logger.warning(f"Could not load CrossEncoder: {e}. Skipping reranking.")
-                return candidates[:top_k]
-
-        pairs = [[query, c["question_text"]] for c in candidates]
-        scores = self._reranker.predict(pairs)
-
-        for c, score in zip(candidates, scores):
-            c["score"] = round(float(score), 4)
-
-        candidates = sorted(candidates, key=lambda x: x["score"], reverse=True)
-        return candidates[:top_k]
-
-    def _fetch_from_sqlite(self, faiss_ids: list, scores: list) -> list[dict]:
-        """Map FAISS integer IDs back to question text via SQLite."""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        results = []
-        for fid, score in zip(faiss_ids, scores):
-            if fid == -1:  # FAISS returns -1 for empty slots
-                continue
-            cursor.execute(
-                "SELECT question_id, question_text FROM questions WHERE faiss_idx=?",
-                (int(fid),),
-            )
-            row = cursor.fetchone()
-            if row:
-                results.append({
-                    "question_id":   row[0],
-                    "question_text": row[1],
-                    "score":         round(float(score), 4),
-                })
-        conn.close()
-        return results
-
-
 def evaluate_retrieval_quality(retriever: SimilarQuestionRetriever, test_df: pd.DataFrame):
     """
     Build retrieval ground truth from test duplicate pairs and evaluate using vectorized batch search.
@@ -520,7 +337,7 @@ def evaluate_retrieval_quality(retriever: SimilarQuestionRetriever, test_df: pd.
         ground_truth.setdefault(row["qid1"], []).append(row["qid2"])
         ground_truth.setdefault(row["qid2"], []).append(row["qid1"])
 
-    sample_qids = list(ground_truth.keys())[:1000]
+    list(ground_truth.keys())[:1000]
 
     # Load question texts & faiss_idx mapping from SQLite
     db_path = FAISS_DIR / FAISS_CFG["metadata_db"]
@@ -568,6 +385,9 @@ def evaluate_retrieval_quality(retriever: SimilarQuestionRetriever, test_df: pd.
 
 # ── Main Entry Point ─────────────────────────────────────────────────────────
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    ensure_data_dirs()
+    logger.info(f"Using device: {DEVICE}")
     # Load data
     train = pd.read_parquet(PROCESSED_DIR / "train_cleaned.parquet")
     val   = pd.read_parquet(PROCESSED_DIR / "val_cleaned.parquet")
@@ -592,7 +412,7 @@ if __name__ == "__main__":
     # ── Phase 3: Evaluate retrieval ───────────────────────────────────────────
     logger.info("\n" + "="*60 + "\nPHASE 3: Evaluating Retrieval\n" + "="*60)
     retriever = SimilarQuestionRetriever(
-        model_path=SBERT_CFG["output_model_dir"],
+        model_path=str(SBERT_MODEL_PATH),
         index_path=str(FAISS_DIR / FAISS_CFG["index_filename"]),
         db_path=str(FAISS_DIR / FAISS_CFG["metadata_db"]),
     )

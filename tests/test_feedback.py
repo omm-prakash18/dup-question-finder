@@ -6,9 +6,7 @@ PRODUCTION FAILURE MODE:
   - Invalid rating values (e.g. rating > 5 or rating < 1) must be rejected with 422.
 """
 
-import sqlite3
 import pytest
-from pathlib import Path
 from fastapi.testclient import TestClient
 
 

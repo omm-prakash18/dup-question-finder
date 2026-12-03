@@ -8,7 +8,10 @@ paths:
 
 # ─── Dataset ──────────────────────────────────────────────────────────────────
 dataset:
-  name: "quora"            # HuggingFace dataset id
+  name: "nyu-mll/glue"     # HuggingFace dataset repo (QQP subset)
+  subset: "qqp"
+  # Pinned commit: a moved/tampered upstream repo can't silently change the data.
+  revision: "bcdcba79d07bc864c1c254ccfcedcce55bcc9a8c"
   split: "train"           # The quora HF dataset has only a train split
   seed: 42
   test_size: 0.15
@@ -36,6 +39,7 @@ baseline:
 # ─── SBERT Fine-tuning ────────────────────────────────────────────────────────
 sbert:
   base_model: "sentence-transformers/all-mpnet-base-v2"
+  base_model_revision: "e8c3b32edf5434bc2275fc9bab85f82640a19130"  # pinned commit
   output_model_dir: "data/models/sbert_finetuned"
   batch_size: 64
   num_epochs: 3

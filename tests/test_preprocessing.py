@@ -8,13 +8,11 @@ Verifies:
   4. Both modes: 'classical' (full clean) vs 'transformer' (minimal clean).
 """
 
-import pytest
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.data.preprocess import (
-    remove_html, remove_urls, expand_contractions_text,
     clean_classical, clean_transformer
 )
 

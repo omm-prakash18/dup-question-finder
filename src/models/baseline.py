@@ -17,8 +17,6 @@ import json
 import joblib
 from pathlib import Path
 
-import yaml
-import numpy as np
 import pandas as pd
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
@@ -35,12 +33,10 @@ from src.evaluation.metrics import evaluate_classifier, print_confusion_matrix
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
-CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.yaml"
-with open(CONFIG_PATH) as f:
-    CFG = yaml.safe_load(f)
+from src.config import CFG, resolve_path  # noqa: E402
 
-PROCESSED_DIR = Path(CFG["paths"]["processed_data"])
-MODEL_DIR = Path(CFG["paths"]["model_dir"])
+PROCESSED_DIR = resolve_path(CFG["paths"]["processed_data"])
+MODEL_DIR = resolve_path(CFG["paths"]["model_dir"])
 MODEL_DIR.mkdir(parents=True, exist_ok=True)
 
 

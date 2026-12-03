@@ -25,7 +25,6 @@ import logging
 from typing import Optional
 
 import numpy as np
-import pandas as pd
 from sklearn.metrics import (
     precision_recall_fscore_support,
     roc_auc_score,
@@ -83,7 +82,7 @@ def evaluate_classifier(
 def print_confusion_matrix(y_true: np.ndarray, y_pred: np.ndarray):
     cm = confusion_matrix(y_true, y_pred)
     tn, fp, fn, tp = cm.ravel()
-    print(f"\nConfusion Matrix:")
+    print("\nConfusion Matrix:")
     print(f"  TN={tn:>6,}  FP={fp:>6,}")
     print(f"  FN={fn:>6,}  TP={tp:>6,}")
 

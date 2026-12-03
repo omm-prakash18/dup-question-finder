@@ -15,23 +15,18 @@ Provides:
 """
 
 import sys
-import json
-import sqlite3
 from pathlib import Path
 import numpy as np
 import pandas as pd
-import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from src.evaluation.metrics import evaluate_classifier, evaluate_retrieval, print_confusion_matrix
+from src.evaluation.metrics import evaluate_classifier, print_confusion_matrix
 
-CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.yaml"
-with open(CONFIG_PATH) as f:
-    CFG = yaml.safe_load(f)
+from src.config import CFG, resolve_path  # noqa: E402
 
-PROCESSED_DIR = Path(CFG["paths"]["processed_data"])
-MODEL_DIR     = Path(CFG["paths"]["model_dir"])
-FAISS_DIR     = Path(CFG["paths"]["faiss_dir"])
+PROCESSED_DIR = resolve_path(CFG["paths"]["processed_data"])
+MODEL_DIR     = resolve_path(CFG["paths"]["model_dir"])
+FAISS_DIR     = resolve_path(CFG["paths"]["faiss_dir"])
 
 
 def slice_by_length(df: pd.DataFrame) -> dict:
@@ -119,7 +114,6 @@ def run_deep_evaluation():
         for slice_name, slice_df in slices.items():
             if len(slice_df) == 0:
                 continue
-            slice_idx = slice_df.index
             slice_y = y_test[slice_df.index]
             slice_prob = y_prob[slice_df.index]
             slice_pred = (slice_prob >= 0.5).astype(int)

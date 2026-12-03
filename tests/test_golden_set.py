@@ -69,7 +69,6 @@ class TestGoldenSetRegression:
         """
         Runs the classical baseline model against the golden set and asserts accuracy >= 80%.
         """
-        import joblib
         import pandas as pd
         from src.models.sbert_pipeline import SimilarQuestionRetriever
         import torch.nn.functional as F

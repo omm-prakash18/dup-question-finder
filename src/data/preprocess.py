@@ -22,17 +22,16 @@ import html
 import logging
 from pathlib import Path
 
-import yaml
 import pandas as pd
 import contractions
 
 logger = logging.getLogger(__name__)
 
-CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.yaml"
-with open(CONFIG_PATH) as f:
-    CFG = yaml.safe_load(f)
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.config import CFG, resolve_path  # noqa: E402
 
-PROCESSED_DIR = Path(CFG["paths"]["processed_data"])
+PROCESSED_DIR = resolve_path(CFG["paths"]["processed_data"])
 
 # Compile regexes once at module load (performance)
 _URL_RE = re.compile(
