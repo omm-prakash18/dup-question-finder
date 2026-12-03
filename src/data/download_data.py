@@ -11,13 +11,10 @@ WHY quora (HF) instead of Kaggle?
   - Fully reproducible with a single `load_dataset` call.
 """
 
-import os
-import json
 import sqlite3
 import logging
 from pathlib import Path
 
-import yaml
 import pandas as pd
 from datasets import load_dataset
 
@@ -29,13 +26,13 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # Load central config
-CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.yaml"
-with open(CONFIG_PATH) as f:
-    CFG = yaml.safe_load(f)
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.config import CFG, resolve_path  # noqa: E402
 
-RAW_DIR = Path(CFG["paths"]["raw_data"])
-PROCESSED_DIR = Path(CFG["paths"]["processed_data"])
-FAISS_DIR = Path(CFG["paths"]["faiss_dir"])
+RAW_DIR = resolve_path(CFG["paths"]["raw_data"])
+PROCESSED_DIR = resolve_path(CFG["paths"]["processed_data"])
+FAISS_DIR = resolve_path(CFG["paths"]["faiss_dir"])
 RAW_DIR.mkdir(parents=True, exist_ok=True)
 PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
 FAISS_DIR.mkdir(parents=True, exist_ok=True)
@@ -45,15 +42,14 @@ FAISS_DIR.mkdir(parents=True, exist_ok=True)
 def load_quora_dataset():
     """
     Downloads the Quora Question Pairs dataset via HuggingFace `datasets`.
-    Primary source: `glue/qqp` (official HuggingFace CDN mirror).
-    Fallback: `quora`
+    Source and pinned revision come from config.yaml (`dataset.*`).
     """
-    logger.info("Downloading HuggingFace dataset ('glue', 'qqp')...")
-    try:
-        ds = load_dataset("glue", "qqp", split="train")
-    except Exception as e:
-        logger.warning(f"Could not load GLUE QQP ({e}), trying 'quora'...")
-        ds = load_dataset("quora", split="train", trust_remote_code=True)
+    ds_cfg = CFG["dataset"]
+    name, subset, revision = ds_cfg["name"], ds_cfg.get("subset"), ds_cfg.get("revision")
+    logger.info(f"Downloading HuggingFace dataset {name}/{subset} @ {revision}...")
+    # Revision is pinned to a commit SHA in config.yaml, and trust_remote_code
+    # is deliberately never enabled (it would execute code from the dataset repo).
+    ds = load_dataset(name, subset, split="train", revision=revision)
 
     logger.info(f"Loaded {len(ds):,} question pairs.")
     logger.info(f"Features: {ds.features}")
@@ -230,9 +226,10 @@ def save_corpus_to_sqlite(corpus: pd.DataFrame):
 # ── Main ─────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     ds = load_quora_dataset()
-    df_raw = ds.to_pandas()
-    corpus_df = build_question_corpus(df_raw)
-    pairs_df = build_pairs_dataframe(df_raw)
+    # Both builders iterate row dicts. (Passing a DataFrame here was a bug:
+    # iterating a DataFrame yields column names, producing an empty corpus.)
+    corpus_df = build_question_corpus(ds)
+    pairs_df = build_pairs_dataframe(ds)
     train, val, test = split_dataframe(pairs_df)
     save_splits(corpus_df, train, val, test)
     save_corpus_to_sqlite(corpus_df)

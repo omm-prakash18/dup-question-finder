@@ -10,6 +10,8 @@ import pytest
 from unittest.mock import MagicMock
 from fastapi.testclient import TestClient
 
+from tests.conftest import AUTH_HEADERS
+
 
 @pytest.fixture
 def client():
@@ -38,7 +40,7 @@ def test_end_to_end_flow(client):
       4. Verify operational metrics via GET /metrics
     """
     # 1. Ingest
-    res_ingest = client.post("/questions", json={"question_text": "How to configure Docker?"})
+    res_ingest = client.post("/questions", json={"question_text": "How to configure Docker?"}, headers=AUTH_HEADERS)
     assert res_ingest.status_code == 200
     qid = res_ingest.json()["question_id"]
 

@@ -22,6 +22,8 @@ from pathlib import Path
 from unittest.mock import MagicMock
 from fastapi.testclient import TestClient
 
+from tests.conftest import AUTH_HEADERS
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
@@ -150,7 +152,8 @@ class TestAdvancedEndpoints:
     def test_ingest_question(self, client):
         res = client.post(
             "/questions",
-            json={"question_text": "What is the capital of France?"}
+            json={"question_text": "What is the capital of France?"},
+            headers=AUTH_HEADERS,
         )
         assert res.status_code == 200
         data = res.json()

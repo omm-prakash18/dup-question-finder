@@ -35,23 +35,20 @@ WHY this set?
 import logging
 from pathlib import Path
 
-import yaml
 import numpy as np
 import pandas as pd
 from rapidfuzz import fuzz
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
 import joblib
 
 logger = logging.getLogger(__name__)
 
-CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.yaml"
-with open(CONFIG_PATH) as f:
-    CFG = yaml.safe_load(f)
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.config import CFG, resolve_path  # noqa: E402
 
-PROCESSED_DIR = Path(CFG["paths"]["processed_data"])
-MODEL_DIR = Path(CFG["paths"]["model_dir"])
-MODEL_DIR.mkdir(parents=True, exist_ok=True)
+PROCESSED_DIR = resolve_path(CFG["paths"]["processed_data"])
+MODEL_DIR = resolve_path(CFG["paths"]["model_dir"])
 
 
 # ── GROUP A: Fuzzy Matching Features ─────────────────────────────────────────
@@ -235,6 +232,7 @@ if __name__ == "__main__":
 
     tfidf = TFIDFSimilarity(max_features=50_000)
     tfidf.fit(train, "q1_classical", "q2_classical")
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
     tfidf.save(MODEL_DIR / "tfidf_vectorizer.pkl")
 
     nlp = load_spacy_model()

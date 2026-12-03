@@ -10,13 +10,11 @@ import sys
 import argparse
 from pathlib import Path
 import pandas as pd
-import yaml
 
-CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.yaml"
-with open(CONFIG_PATH) as f:
-    CFG = yaml.safe_load(f)
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.config import CFG, resolve_path  # noqa: E402
 
-PROCESSED_DIR = Path(CFG["paths"]["processed_data"])
+PROCESSED_DIR = resolve_path(CFG["paths"]["processed_data"])
 
 
 def inspect_dataset(split: str = "train", sample_n: int = 10, seed: int = 42):
@@ -26,9 +24,9 @@ def inspect_dataset(split: str = "train", sample_n: int = 10, seed: int = 42):
         return
 
     df = pd.read_parquet(file_path)
-    print(f"\n" + "="*70)
+    print("\n" + "="*70)
     print(f" DATASET INSPECTION: Split='{split}' | Total Rows: {len(df):,}")
-    print(f"="*70)
+    print("="*70)
 
     # Label statistics
     dup_count = df["is_duplicate"].sum()

@@ -55,7 +55,6 @@ import argparse
 import time
 from pathlib import Path
 
-import yaml
 import numpy as np
 import pandas as pd
 import faiss
@@ -65,12 +64,12 @@ from sentence_transformers import SentenceTransformer
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
-CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.yaml"
-with open(CONFIG_PATH) as f:
-    CFG = yaml.safe_load(f)
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.config import CFG, resolve_path  # noqa: E402
 
-FAISS_DIR     = Path(CFG["paths"]["faiss_dir"])
-PROCESSED_DIR = Path(CFG["paths"]["processed_data"])
+FAISS_DIR     = resolve_path(CFG["paths"]["faiss_dir"])
+PROCESSED_DIR = resolve_path(CFG["paths"]["processed_data"])
 SBERT_CFG     = CFG["sbert"]
 FAISS_CFG     = CFG["faiss"]
 DEVICE        = "cuda" if torch.cuda.is_available() else "cpu"
@@ -238,7 +237,7 @@ if __name__ == "__main__":
                         help="Path to CSV/Parquet of new questions for drift/incremental modes")
     args = parser.parse_args()
 
-    model = SentenceTransformer(SBERT_CFG["output_model_dir"], device=DEVICE)
+    model = SentenceTransformer(str(resolve_path(SBERT_CFG["output_model_dir"])), device=DEVICE)
 
     if args.mode == "drift":
         if not args.new_data:

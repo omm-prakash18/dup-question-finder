@@ -56,22 +56,31 @@ flowchart TD
 
 ```text
 dup-question-finder/
-├── api/                  # Production FastAPI microservice
-│   ├── main.py           # Endpoint definitions & lifecycle events
-│   └── schemas.py        # Pydantic request & response validation schemas
-├── config.yaml           # Centralized configuration (paths, hyperparams)
-├── data/                 # Data directory (.gitignore managed)
-│   ├── faiss/            # FAISS vector index & SQLite metadata store
-│   ├── models/           # Fine-tuned SBERT & XGBoost model artifacts
-│   └── processed/        # Cleaned train, val, test & corpus parquets
-├── src/                  # Core source codebase
-│   ├── data/             # HuggingFace data loaders & text cleaning
-│   ├── evaluation/       # Retrieval metrics (Recall@K, MRR, AUC)
-│   ├── features/         # TF-IDF & fuzzy feature extraction pipeline
-│   └── models/           # Baseline trainer & SBERT/FAISS pipeline
-├── tests/                # Comprehensive unit & integration test suite
-├── Dockerfile            # Containerization configuration
-└── requirements.txt      # Python dependencies
+├── api/                    # FastAPI microservice
+│   ├── main.py             # App factory (create_app) + lifespan
+│   ├── routes.py           # HTTP endpoints (sync handlers, run in thread pool)
+│   ├── schemas.py          # Pydantic request/response validation
+│   ├── security.py         # API-key auth, rate limit, body limit, security headers
+│   ├── settings.py         # Runtime settings from config.yaml + environment
+│   └── feedback_store.py   # SQLite feedback persistence
+├── src/
+│   ├── config.py           # Single config loader; resolves paths from the repo root
+│   ├── data/               # Dataset download (pinned revision) & text cleaning
+│   ├── evaluation/         # Retrieval metrics (Recall@K, MRR, AUC)
+│   ├── features/           # TF-IDF & fuzzy feature extraction
+│   ├── models/
+│   │   ├── retriever.py    # Online retrieval: SBERT → FAISS → SQLite, cache, ingestion
+│   │   ├── sbert_pipeline.py  # Offline: fine-tune SBERT, build FAISS index, evaluate
+│   │   ├── baseline.py     # TF-IDF + XGBoost baseline
+│   │   └── hybrid_search.py   # BM25 + Reciprocal Rank Fusion
+│   └── monitoring/         # Drift detection & re-indexing
+├── tests/                  # Unit, API, security & integration tests
+├── config.yaml             # Paths, hyperparameters, pinned dataset/model revisions
+├── requirements.txt        # Runtime dependencies (used by Docker)
+├── requirements-dev.txt    # + test, lint, security & notebook tooling
+├── .env.example            # Template for secrets / runtime settings
+├── Dockerfile              # Slim, non-root, multi-stage image
+└── docker-compose.yml      # Hardened local deployment
 ```
 
 ---
@@ -81,58 +90,90 @@ dup-question-finder/
 ### 1. Environment Setup
 
 ```bash
-# Clone the repository
 git clone https://github.com/omm-prakash18/dup-question-finder.git
 cd dup-question-finder
 
-# Create & activate virtual environment
 python -m venv .venv
-.venv\Scripts\activate      # On Windows
-# source .venv/bin/activate # On Linux/macOS
+.venv\Scripts\activate      # Windows
+# source .venv/bin/activate # Linux/macOS
 
-# Install dependencies
-pip install -r requirements.txt
+# PyTorch first, from the index matching your hardware
+pip install torch --index-url https://download.pytorch.org/whl/cpu     # CPU
+# pip install torch --index-url https://download.pytorch.org/whl/cu126 # NVIDIA GPU
+
+pip install -r requirements-dev.txt
 ```
+
+> **Windows Smart App Control:** if imports fail with *"An Application Control
+> policy has blocked this file"*, Windows is blocking a very new native wheel
+> that has no reputation yet. Install a slightly older build of the package
+> named in the error, e.g. `pip install "faiss-cpu==1.15.1" "regex==2026.9.29"`,
+> or `"transformers<5.25"` (avoids the `kernels` dependency).
 
 ### 2. Run End-to-End Pipeline
 
 ```bash
-# Step 1: Download & Clean HuggingFace QQP Dataset
-python src/data/download_data.py
+python src/data/download_data.py     # QQP from HF Hub at a pinned commit
 python src/data/preprocess.py
-
-# Step 2: Train Classical Baseline Model (XGBoost)
-python src/models/baseline.py
-
-# Step 3: Fine-tune SBERT & Build FAISS Vector Index
-python src/models/sbert_pipeline.py
+python src/models/baseline.py        # optional: TF-IDF + XGBoost baseline
+python src/models/sbert_pipeline.py  # fine-tune SBERT, build FAISS index, evaluate
 ```
 
-### 3. Launch FastAPI Production Server
+On CPU the SBERT step samples 1,000 training pairs and 1,000 corpus questions so
+it finishes in minutes; set `USE_FULL_CORPUS=1` to index everything.
+
+### 3. Launch the API
 
 ```bash
-uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload
+cp .env.example .env   # then set DQF_API_KEY to enable POST /questions
+uvicorn api.main:app --host 127.0.0.1 --port 8000
 ```
 
-Interactive API documentation available at: `http://localhost:8000/docs`
+Interactive docs: `http://localhost:8000/docs` (disable with `DQF_ENABLE_DOCS=0`).
+
+| Method | Path | Auth | Purpose |
+| :-- | :-- | :-- | :-- |
+| GET  | `/health` | – | Liveness / readiness |
+| GET  | `/metrics` | – | Request count, cache hit rate, index size |
+| POST | `/find_similar` | – | Top-K similar questions |
+| POST | `/find_similar/batch` | – | Up to 100 queries at once |
+| POST | `/questions` | `X-API-Key` | Add a question to the live index |
+| POST | `/feedback` | – | Log relevance feedback |
+
+### 4. Docker
+
+```bash
+docker compose up --build   # reads DQF_* settings from .env
+```
+
+---
+
+## 🔒 Security
+
+- **Auth on writes:** `POST /questions` requires `X-API-Key` (constant-time compare). With no `DQF_API_KEY` set, write endpoints are disabled.
+- **Abuse limits:** per-IP rate limiting (`DQF_RATE_LIMIT_PER_MIN`), 256 KiB body limit, and bounded lengths on every user string, including batch items and feedback.
+- **No information leaks:** clients get generic error messages and full details go only to the server logs. Security headers (CSP, `nosniff`, `DENY` framing) are set on every response.
+- **CORS closed by default:** allow-list origins via `DQF_CORS_ORIGINS`.
+- **Supply chain:** dependency floors are at patched versions (`pip-audit` clean). Dataset and base model are pinned to commit SHAs, and `trust_remote_code` is never enabled.
+- **Container:** slim base image, non-root user, read-only root filesystem, all capabilities dropped, `no-new-privileges`, and the port bound to localhost.
+- **CI:** ruff, bandit, pip-audit and pytest run on every push and PR.
 
 ---
 
 ## 🧪 Testing & Validation
 
-Run the complete test suite:
-
 ```bash
 pytest
 ```
 
-**Test Coverage**: **42 / 42 tests passing (100%)**
-- `tests/test_api.py`: FastAPI endpoints, validation, 404 handlers.
-- `tests/test_data.py`: Data leakage checks, null bounds, class balance.
-- `tests/test_features.py`: TF-IDF sparse math, fuzzy overlap metrics.
-- `tests/test_golden_set.py`: Regression testing on 25 curated pairs.
-- `tests/test_metrics.py`: Classification & ranking metrics (Recall@K, MRR).
-- `tests/test_model.py`: FAISS vector normalization & exact-match retrieval.
+Tests needing downloaded data or a trained model skip cleanly until the pipeline has been run.
+
+- `tests/test_api.py`, `test_batch_endpoint.py`, `test_integration.py`: endpoints & validation
+- `tests/test_security.py`: auth, rate limiting, body limits, error hygiene, headers, CORS
+- `tests/test_retriever.py`: the real retriever with a fake encoder (cache correctness, atomic ingestion, concurrency, persistence)
+- `tests/test_data.py`: leakage checks, nulls, class balance
+- `tests/test_golden_set.py`: regression on 25 curated pairs
+- `tests/test_model.py`: FAISS ↔ SQLite integrity, exact-match retrieval
 
 ---
 

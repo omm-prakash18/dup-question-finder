@@ -10,7 +10,6 @@ Verifies:
      The similarity feature should be lower than identical questions.
 """
 
-import pytest
 import numpy as np
 import pandas as pd
 from pathlib import Path
@@ -18,7 +17,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.features.feature_engineering import (
-    fuzzy_features, length_features, overlap_features, TFIDFSimilarity
+    fuzzy_features, length_features, overlap_features
 )
 
 

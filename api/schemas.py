@@ -5,8 +5,12 @@ Pydantic models for FastAPI request/response validation.
 Strong typing here prevents silent bugs and auto-generates OpenAPI docs.
 """
 
-from pydantic import BaseModel, Field, field_validator
-from typing import Optional
+from typing import Annotated, Optional
+
+from pydantic import BaseModel, Field, StringConstraints, field_validator
+
+# A stripped, bounded question string — reused everywhere user text enters the API.
+QuestionText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=1000)]
 
 
 class SimilarQuestionRequest(BaseModel):
@@ -70,11 +74,11 @@ class HealthResponse(BaseModel):
 
 class BatchSimilarQuestionRequest(BaseModel):
     """Request body for batch retrieval."""
-    questions: list[str] = Field(
+    questions: list[QuestionText] = Field(
         ...,
         min_length=1,
         max_length=100,
-        description="List of questions to search (max 100).",
+        description="List of questions to search (max 100, each 3-1000 chars).",
     )
     top_k: int = Field(default=5, ge=1, le=20)
     score_threshold: float = Field(default=0.3, ge=0.0, le=1.0)
@@ -109,8 +113,8 @@ class IngestQuestionResponse(BaseModel):
 
 class UserFeedbackRequest(BaseModel):
     """Request body for submitting user relevance feedback."""
-    query: str
-    retrieved_question_id: int
+    query: QuestionText
+    retrieved_question_id: int = Field(..., ge=0)
     is_relevant: bool = Field(..., description="True if retrieved question was a relevant duplicate.")
     user_rating: Optional[int] = Field(None, ge=1, le=5, description="Optional rating 1-5")
 

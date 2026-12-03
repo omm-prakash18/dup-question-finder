@@ -1,370 +1,137 @@
 """
 api/main.py
 ─────────────────────────────────────────────────────────────────────────────
-STEP 5: FastAPI Service — Similar Question Finder
+FastAPI service — Similar Question Finder.
 
-Endpoints:
-  GET  /health           — liveness/readiness check
-  POST /find_similar     — core retrieval endpoint
-  GET  /docs             — auto-generated Swagger UI
+Layout
+  api/settings.py        runtime settings (config.yaml + environment)
+  api/security.py        API-key auth, rate limit, body limit, security headers
+  api/feedback_store.py  SQLite feedback persistence
+  api/routes.py          HTTP endpoints
+  api/main.py            app factory + lifespan (this file)
 
-Design decisions:
-  - Model and FAISS index loaded ONCE at startup via lifespan context manager.
-    This avoids re-loading the 420MB model on every request (which would add
-    ~5s latency per call).
-  - The retriever is stored in `app.state` for thread-safe access.
-  - Request logging middleware records latency for every request to enable
-    p99 latency monitoring in production.
+Endpoints
+  GET  /health              liveness/readiness
+  GET  /metrics             operational metrics
+  POST /find_similar        top-K similar questions
+  POST /find_similar/batch  vectorised batch search
+  POST /questions           add a question to the index   (requires X-API-Key)
+  POST /feedback            log relevance feedback
 
-Production monitoring advice (inline below):
-  - LOG: request latency, top_k, score_threshold, query length
-  - MONITOR: embedding drift (monthly cosine similarity to centroid),
-             click-through rate on returned suggestions (requires frontend signal),
-             index size growth (trigger re-indexing when corpus grows >10%)
+The model and FAISS index are loaded ONCE at startup. Tests (or other
+callers) can inject a retriever by setting `app.state.retriever` before the
+app starts; the lifespan will not overwrite it.
 """
 
-import time
+from __future__ import annotations
+
 import logging
-import sys
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-import yaml
-import uvicorn
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 
-# Make src importable inside Docker and local dev
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from src.models.sbert_pipeline import SimilarQuestionRetriever
-from api.schemas import (
-    SimilarQuestionRequest,
-    SimilarQuestionResponse,
-    SimilarQuestion,
-    HealthResponse,
-    BatchSimilarQuestionRequest,
-    BatchSimilarQuestionResponse,
-    IngestQuestionRequest,
-    IngestQuestionResponse,
-    UserFeedbackRequest,
-    UserFeedbackResponse,
-    MetricsResponse,
-)
+from api.feedback_store import FeedbackStore
+from api.routes import router
+from api.security import SecurityMiddleware
+from api.settings import Settings
 
-# ── Config ────────────────────────────────────────────────────────────────────
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
-)
 logger = logging.getLogger(__name__)
 
-CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.yaml"
-with open(CONFIG_PATH) as f:
-    CFG = yaml.safe_load(f)
 
-MODEL_PATH = CFG["sbert"]["output_model_dir"]
-INDEX_PATH = str(Path(CFG["paths"]["faiss_dir"]) / CFG["faiss"]["index_filename"])
-DB_PATH    = str(Path(CFG["paths"]["faiss_dir"]) / CFG["faiss"]["metadata_db"])
-FEEDBACK_DB = str(Path(__file__).resolve().parent.parent / CFG["api"].get("feedback_db", "data/faiss/feedback.db"))
+def _load_retriever(settings: Settings):
+    if not settings.load_model_on_startup:
+        return None
+    paths = (settings.model_path, settings.index_path, settings.db_path)
+    if not all(Path(p).exists() for p in paths):
+        logger.warning("Model/index files not found; serving without a retriever (endpoints return 503).")
+        return None
+    try:
+        from src.models.retriever import SimilarQuestionRetriever
+
+        return SimilarQuestionRetriever(
+            model_path=settings.model_path, index_path=settings.index_path, db_path=settings.db_path
+        )
+    except Exception:
+        logger.exception("Failed to load model/index")
+        return None
 
 
-# ── Lifespan: load model once at startup ─────────────────────────────────────
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """
-    FastAPI lifespan handler (replaces deprecated on_event startup/shutdown).
-    Loads the retriever at startup; releases resources at shutdown.
-    """
-    logger.info("Loading SBERT model and FAISS index...")
-    app.state.start_time = time.time()
-    if not hasattr(app.state, "request_count"):
-        app.state.request_count = 0
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or Settings.from_env()
 
-    if getattr(app.state, "retriever", None) is None:
-        if Path(MODEL_PATH).exists() and Path(INDEX_PATH).exists() and Path(DB_PATH).exists():
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.start_time = time.time()
+        if getattr(app.state, "retriever", None) is None:
+            logger.info("Loading SBERT model and FAISS index...")
+            app.state.retriever = _load_retriever(settings)
+        try:
+            app.state.feedback_store.init()
+        except Exception:
+            logger.exception("Could not initialise feedback DB")
+        if not settings.api_key:
+            logger.warning("DQF_API_KEY not set: write endpoints (/questions) are disabled.")
+        yield
+        retriever = getattr(app.state, "retriever", None)
+        if retriever is not None and hasattr(retriever, "persist_index"):
             try:
-                retriever = SimilarQuestionRetriever(
-                    model_path=MODEL_PATH,
-                    index_path=INDEX_PATH,
-                    db_path=DB_PATH,
-                )
-                app.state.retriever = retriever
-                logger.info("Service ready.")
-            except Exception as e:
-                logger.error(f"Failed to load model/index: {e}")
-                app.state.retriever = None
-        else:
-            logger.info("Model or index files not found on disk. Service running without preloaded retriever.")
-            app.state.retriever = None
+                retriever.persist_index()
+            except Exception:
+                logger.exception("Failed to persist FAISS index on shutdown")
+        logger.info("Shutting down service.")
 
-    # Initialize feedback table in SQLite
-    try:
-        import sqlite3
-        Path(FEEDBACK_DB).parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(FEEDBACK_DB)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS feedback (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-                query TEXT NOT NULL,
-                retrieved_question_id INTEGER NOT NULL,
-                is_relevant INTEGER NOT NULL,
-                user_rating INTEGER
-            )
-        """)
-        conn.commit()
-        conn.close()
-    except Exception as e:
-        logger.warning(f"Could not initialize feedback DB: {e}")
+    app = FastAPI(
+        title="Similar Question Finder API",
+        description="Semantic duplicate question retrieval using Sentence-BERT + FAISS.",
+        version="1.1.0",
+        lifespan=lifespan,
+        docs_url="/docs" if settings.enable_docs else None,
+        redoc_url="/redoc" if settings.enable_docs else None,
+        openapi_url="/openapi.json" if settings.enable_docs else None,
+    )
+    app.state.settings = settings
+    app.state.retriever = None
+    app.state.request_count = 0
+    app.state.start_time = time.time()
+    app.state.feedback_store = FeedbackStore(settings.feedback_db)
 
-    yield  # Application runs here
+    # Middleware order: the last added runs first (outermost).
+    if settings.cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(settings.cors_origins),
+            allow_methods=["GET", "POST"],
+            allow_headers=["Content-Type", "X-API-Key"],
+        )
 
-    logger.info("Shutting down service.")
-
-
-# ── App Instance ─────────────────────────────────────────────────────────────
-app = FastAPI(
-    title="Similar Question Finder API",
-    description=(
-        "Semantic duplicate question retrieval using Sentence-BERT + FAISS. "
-        "Given a question, returns the top-K most semantically similar questions "
-        "from a 1M+ corpus, with cosine similarity scores."
-    ),
-    version="1.0.0",
-    lifespan=lifespan,
-)
-
-# CORS — allow all origins for development; restrict in production
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["GET", "POST"],
-    allow_headers=["*"],
-)
-
-
-# ── Middleware: request latency logging ───────────────────────────────────────
-@app.middleware("http")
-async def log_requests(request: Request, call_next):
-    start = time.perf_counter()
-    if hasattr(app.state, "request_count"):
+    @app.middleware("http")
+    async def log_requests(request: Request, call_next):
+        start = time.perf_counter()
         app.state.request_count += 1
-
-    response = await call_next(request)
-    elapsed_ms = (time.perf_counter() - start) * 1000
-    logger.info(
-        f"{request.method} {request.url.path} "
-        f"-> {response.status_code} ({elapsed_ms:.1f}ms)"
-    )
-    return response
-
-
-# ── Endpoints ─────────────────────────────────────────────────────────────────
-@app.get("/health", response_model=HealthResponse, tags=["Monitoring"])
-async def health_check():
-    retriever = getattr(app.state, "retriever", None)
-    if retriever is None:
-        raise HTTPException(
-            status_code=503,
-            detail="Model not loaded. Check startup logs.",
+        response = await call_next(request)
+        logger.info(
+            "%s %s -> %d (%.1fms)",
+            request.method, request.url.path, response.status_code, (time.perf_counter() - start) * 1000,
         )
+        return response
 
-    import torch
-    return HealthResponse(
-        status="ok",
-        model_loaded=True,
-        index_size=int(retriever.index.ntotal),
-        device="cuda" if torch.cuda.is_available() else "cpu",
-    )
+    app.add_middleware(SecurityMiddleware, settings=settings)
+    app.include_router(router)
+    return app
 
 
-@app.post("/find_similar", response_model=SimilarQuestionResponse, tags=["Retrieval"])
-async def find_similar(body: SimilarQuestionRequest):
-    retriever = getattr(app.state, "retriever", None)
-    if retriever is None:
-        raise HTTPException(
-            status_code=503,
-            detail="Model not available. Please try again later.",
-        )
-
-    t0 = time.perf_counter()
-
-    try:
-        # Check semantic cache if available
-        if hasattr(retriever, "search_with_cache"):
-            raw_results, was_cached = retriever.search_with_cache(body.question, top_k=body.top_k * 2)
-        else:
-            raw_results = retriever.search(body.question, top_k=body.top_k * 2)
-    except Exception as e:
-        logger.error(f"Retrieval error: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Retrieval failed: {str(e)}")
-
-    # Rerank if enabled in config
-    if CFG["api"].get("rerank_enabled", False) and hasattr(retriever, "rerank"):
-        raw_results = retriever.rerank(body.question, raw_results, top_k=body.top_k * 2)
-
-    # Filter by score threshold and truncate to top_k
-    filtered = [
-        SimilarQuestion(**r)
-        for r in raw_results
-        if r["score"] >= body.score_threshold
-    ][:body.top_k]
-
-    latency_ms = (time.perf_counter() - t0) * 1000
-
-    logger.info(
-        f"find_similar | "
-        f"query_len={len(body.question)} | "
-        f"top_k={body.top_k} | "
-        f"threshold={body.score_threshold} | "
-        f"results={len(filtered)} | "
-        f"latency={latency_ms:.1f}ms"
-    )
-
-    return SimilarQuestionResponse(
-        query=body.question,
-        results=filtered,
-        result_count=len(filtered),
-        latency_ms=round(latency_ms, 2),
-    )
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s — %(message)s")
+app = create_app()
 
 
-@app.post("/find_similar/batch", response_model=BatchSimilarQuestionResponse, tags=["Retrieval"])
-async def find_similar_batch(body: BatchSimilarQuestionRequest):
-    """
-    Vectorized batch search for multiple query questions.
-    """
-    retriever = getattr(app.state, "retriever", None)
-    if retriever is None:
-        raise HTTPException(status_code=503, detail="Model not available.")
-
-    t0 = time.perf_counter()
-
-    try:
-        if hasattr(retriever, "search_batch"):
-            batch_results = retriever.search_batch(body.questions, top_k=body.top_k * 2)
-        else:
-            batch_results = [retriever.search(q, top_k=body.top_k * 2) for q in body.questions]
-    except Exception as e:
-        logger.error(f"Batch retrieval error: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Batch retrieval failed: {str(e)}")
-
-    responses = []
-    for q, raw_res in zip(body.questions, batch_results):
-        filtered = [
-            SimilarQuestion(**r)
-            for r in raw_res
-            if r["score"] >= body.score_threshold
-        ][:body.top_k]
-
-        responses.append(
-            SimilarQuestionResponse(
-                query=q,
-                results=filtered,
-                result_count=len(filtered),
-                latency_ms=round((time.perf_counter() - t0) * 1000 / len(body.questions), 2),
-            )
-        )
-
-    total_latency = (time.perf_counter() - t0) * 1000
-    return BatchSimilarQuestionResponse(
-        query_count=len(body.questions),
-        responses=responses,
-        total_latency_ms=round(total_latency, 2),
-    )
-
-
-@app.post("/questions", response_model=IngestQuestionResponse, tags=["Management"])
-async def ingest_question(body: IngestQuestionRequest):
-    """
-    Dynamically add a new question to the FAISS index and SQLite metadata store.
-    """
-    retriever = getattr(app.state, "retriever", None)
-    if retriever is None:
-        raise HTTPException(status_code=503, detail="Model not available.")
-
-    try:
-        new_qid, faiss_idx = retriever.add_question(body.question_text)
-        return IngestQuestionResponse(
-            question_id=new_qid,
-            question_text=body.question_text,
-            index_size=int(retriever.index.ntotal),
-            status="success",
-        )
-    except Exception as e:
-        logger.error(f"Failed to ingest question: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Ingestion failed: {str(e)}")
-
-
-@app.post("/feedback", response_model=UserFeedbackResponse, tags=["Feedback"])
-async def submit_feedback(body: UserFeedbackRequest):
-    """
-    Log user relevance ratings into SQLite feedback database.
-    """
-    import sqlite3
-    try:
-        Path(FEEDBACK_DB).parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(FEEDBACK_DB)
-        cursor = conn.cursor()
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS feedback (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-                query TEXT NOT NULL,
-                retrieved_question_id INTEGER NOT NULL,
-                is_relevant INTEGER NOT NULL,
-                user_rating INTEGER
-            )
-        """)
-        cursor.execute(
-            """
-            INSERT INTO feedback (query, retrieved_question_id, is_relevant, user_rating)
-            VALUES (?, ?, ?, ?)
-            """,
-            (body.query, body.retrieved_question_id, 1 if body.is_relevant else 0, body.user_rating),
-        )
-        feedback_id = cursor.lastrowid
-        conn.commit()
-        conn.close()
-        return UserFeedbackResponse(feedback_id=feedback_id, status="logged")
-    except Exception as e:
-        logger.error(f"Failed to log feedback: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Feedback logging failed: {str(e)}")
-
-
-@app.get("/metrics", response_model=MetricsResponse, tags=["Monitoring"])
-async def get_metrics():
-    """
-    Get operational performance metrics.
-    """
-    retriever = getattr(app.state, "retriever", None)
-    index_size = int(retriever.index.ntotal) if retriever else 0
-    cache_hits = getattr(retriever, "cache_hits", 0) if retriever else 0
-    cache_misses = getattr(retriever, "cache_misses", 0) if retriever else 0
-    total_cache = cache_hits + cache_misses
-    hit_rate = round(cache_hits / total_cache, 4) if total_cache > 0 else 0.0
-
-    start_time = getattr(app.state, "start_time", time.time())
-    uptime = round(time.time() - start_time, 2)
-    req_count = getattr(app.state, "request_count", 0)
-
-    return MetricsResponse(
-        total_requests=req_count,
-        cache_hits=cache_hits,
-        cache_misses=cache_misses,
-        cache_hit_rate=hit_rate,
-        index_size=index_size,
-        uptime_seconds=uptime,
-    )
-
-
-# ── Dev Server ────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    uvicorn.run(
-        "api.main:app",
-        host=CFG["api"]["host"],
-        port=CFG["api"]["port"],
-        reload=True,    # hot-reload on code changes (dev only)
-        workers=1,      # single worker in dev; use gunicorn for prod
-    )
+    import uvicorn
+
+    from src.config import API_CFG
+
+    # Local dev: bind to loopback only. In containers, uvicorn is started by
+    # the Dockerfile CMD with an explicit --host.
+    uvicorn.run("api.main:app", host="127.0.0.1", port=API_CFG["port"], reload=True, workers=1)

@@ -7,8 +7,8 @@ Run this instead of manually installing packages:
 What it does:
   1. Verifies Python 3.12 is being used (not 3.14+ which lacks torch wheels)
   2. Creates/verifies .venv with Python 3.12
-  3. Installs PyTorch 2.3.1 + CUDA 12.1 from pytorch.org (handles large download)
-  4. Installs remaining dependencies from requirements.txt
+  3. Installs PyTorch (>=2.8, CUDA 12.6 wheels; pass --cpu for CPU-only)
+  4. Installs remaining dependencies from requirements-dev.txt
   5. Optionally installs spaCy model for word-embedding features in baseline
   6. Prints a summary of what to run next
 """
@@ -50,23 +50,25 @@ def main():
     # Install PyTorch with CUDA 12.1 — must be BEFORE requirements.txt
     # so that other packages link against the correct torch version
     print("\n" + "="*60)
-    print("Installing PyTorch 2.3.1 + CUDA 12.1 (~2.4 GB download)")
+    cpu = "--cpu" in sys.argv
+    index = "https://download.pytorch.org/whl/" + ("cpu" if cpu else "cu126")
+    print(f"Installing PyTorch >=2.8 from {index}")
     print("This may take several minutes on slow connections...")
     print("="*60)
     run([
         *pip, "install",
-        "torch==2.3.1", "torchvision", "torchaudio",
-        "--index-url", "https://download.pytorch.org/whl/cu121",
+        "torch>=2.8.0",
+        "--index-url", index,
         "--timeout", "300",
         "--retries", "10",
     ])
 
     # Install remaining dependencies
     print("\n" + "="*60)
-    print("Installing all other dependencies from requirements.txt")
+    print("Installing all other dependencies from requirements-dev.txt")
     print("="*60)
     run([
-        *pip, "install", "-r", "requirements.txt",
+        *pip, "install", "-r", "requirements-dev.txt",
         "--timeout", "300",
         "--retries", "10",
     ])

@@ -1,21 +1,16 @@
-version: "3.9"
-
 # ─────────────────────────────────────────────────────────────────────────────
 # docker-compose.yml — Similar Question Finder
-# ─────────────────────────────────────────────────────────────────────────────
 #
-# Usage:
-#   Build model artifacts first (outside Docker):
-#     python src/data/download_data.py
-#     python src/data/preprocess.py
-#     python src/models/sbert_pipeline.py
+#   1. Build model artifacts first (outside Docker):
+#        python src/data/download_data.py
+#        python src/data/preprocess.py
+#        python src/models/sbert_pipeline.py
+#   2. Put secrets in a local .env file (git-ignored), e.g.
+#        DQF_API_KEY=<long random string>
+#        DQF_CORS_ORIGINS=https://your-frontend.example
+#   3. docker compose up --build
 #
-#   Then run the API:
-#     docker-compose up --build
-#
-#   Access:
-#     API:     http://localhost:8000
-#     Swagger: http://localhost:8000/docs
+# API: http://localhost:8000   (bound to localhost only; front with a TLS proxy for remote access)
 # ─────────────────────────────────────────────────────────────────────────────
 
 services:
@@ -25,33 +20,36 @@ services:
       dockerfile: Dockerfile
     container_name: similar_questions_api
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
-      # Mount the data directory (contains FAISS index, SQLite DB, fine-tuned model)
-      # This means you can update the index without rebuilding the Docker image
-      - ./data:/app/data:ro    # read-only inside the container
+      # Read-write because live ingestion (/questions) and feedback write here.
+      - ./data:/app/data
+    env_file:
+      - path: .env
+        required: false
     environment:
-      - PYTHONUNBUFFERED=1
-      - TRANSFORMERS_CACHE=/app/data/models/hf_cache
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]    # requires NVIDIA Container Toolkit
+      - DQF_API_KEY=${DQF_API_KEY:-}
+      - DQF_CORS_ORIGINS=${DQF_CORS_ORIGINS:-}
+      - DQF_RATE_LIMIT_PER_MIN=${DQF_RATE_LIMIT_PER_MIN:-120}
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 90s    # give model time to load on startup
-
-  # Optional: Prometheus metrics scraping (for production monitoring)
-  # prometheus:
-  #   image: prom/prometheus:latest
-  #   ports:
-  #     - "9090:9090"
-  #   volumes:
-  #     - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      start_period: 90s
+    # GPU: build with TORCH_INDEX_URL=.../cu126 and uncomment (needs NVIDIA Container Toolkit)
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]

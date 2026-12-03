@@ -11,14 +11,12 @@ from pathlib import Path
 import pandas as pd
 import numpy as np
 from scipy.stats import pointbiserialr
-import yaml
 
-CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.yaml"
-with open(CONFIG_PATH) as f:
-    CFG = yaml.safe_load(f)
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.config import CFG, resolve_path  # noqa: E402
 
-PROCESSED_DIR = Path(CFG["paths"]["processed_data"])
-MODEL_DIR     = Path(CFG["paths"]["model_dir"])
+PROCESSED_DIR = resolve_path(CFG["paths"]["processed_data"])
+MODEL_DIR     = resolve_path(CFG["paths"]["model_dir"])
 
 # Add root to import path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
